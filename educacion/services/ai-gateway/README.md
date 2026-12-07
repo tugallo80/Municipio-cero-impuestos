@@ -77,3 +77,13 @@ gcloud logging read 'jsonPayload.evento="kay_uso"' --project=municipio-ia --limi
 - `eduTareas`: profe → `sugerir` (IA), `enviar`, `listar`, `borrar`; alumno → `mias`, `marcar`. Formato común
   con el modo directo del alumno (EDU.06d): `docs/sesiones/EDU.04f-tareas-y-mapa.md`.
 - `eduMapa`: `curso` (alumnos demo sin nombres + lo guardado), `proponer` (IA, solo IDs y rasgos), `guardar`.
+
+## Claude para texto y PDF (dic-2026)
+- `eduPlan` (lee el PDF), `eduMentora`, `eduTareas` (`sugerir`), `eduMapa` (`proponer`): **Claude Haiku 5.5** (effort low).
+- `eduTutor`: **Claude Sonnet 5.5** (effort low, con streaming): charla larga con un chico, la calidad pesa más.
+  Para abaratar: `EDU_MODELO_CLAUDE_TUTOR=claude-haiku-5-5` en `.env`.
+- Siguen en Gemini: la voz en vivo (`eduKayToken`/`eduKayUso`) y la clase grabada (`eduClase`: entra audio).
+- Respaldo: si Claude falla (sin saldo, 429, 5xx, tiempo, rechazo, JSON roto) se usa Gemini como antes y queda en
+  los logs `jsonPayload.evento="claude_respaldo_gemini"`. Código: `src/claude.js`; costos: `costoIA` en `src/costos.js`.
+- Secreto **`ANTHROPIC_API_KEY`** en Secret Manager (paso 8 de `tools/cloudshell/configurar-nande.sh`). **Tiene que
+  existir antes del deploy**: si no, Firebase no publica las Functions que lo usan.

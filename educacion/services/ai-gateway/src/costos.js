@@ -111,4 +111,33 @@ function costoClase(meta, modelo) {
   return { tokens: acc, totalTokens: totalTokens(acc), costoUsd: Math.round(usd * 1_000_000) / 1_000_000, precios: p };
 }
 
-module.exports = { PRECIOS_USD_POR_MILLON, normalizarUso, resumirUso, costoUsd, totalTokens, costoClase, precioClase };
+// ── Claude (dic-2026): texto y lectura de PDF ──
+// USD por millón de tokens. Caché: escribir = 1,25 × entrada; leer = 0,1 × entrada.
+const PRECIOS_CLAUDE = {
+  'claude-haiku-5-5': { entrada: 0.1, salida: 0.5 },
+  'claude-sonnet-5-5': { entrada: 2.0, salida: 10.0 },
+};
+// Modelo que no está en la tabla: el más caro de la tabla (la estimación nunca queda corta).
+const PRECIO_CLAUDE_DESCONOCIDO = { entrada: 2.0, salida: 10.0 };
+
+/** Costo de una llamada a Claude a partir de su `usage` (mismo formato que costoClase). */
+function costoClaude(uso, modelo) {
+  const acc = VACIO();
+  const base = PRECIOS_CLAUDE[String(modelo || '')] || PRECIO_CLAUDE_DESCONOCIDO;
+  const p = { entrada: precio('EDU_PRECIO_CLAUDE_ENTRADA', base.entrada), salida: precio('EDU_PRECIO_CLAUDE_SALIDA', base.salida) };
+  const u = uso && typeof uso === 'object' ? uso : {};
+  const entrada = entero(u.input_tokens);
+  const escritura = entero(u.cache_creation_input_tokens);
+  const lectura = entero(u.cache_read_input_tokens);
+  acc.entradaTexto = entrada + escritura + lectura;
+  acc.salidaTexto = entero(u.output_tokens);
+  const usd = ((entrada + escritura * 1.25 + lectura * 0.1) * p.entrada + acc.salidaTexto * p.salida) / 1_000_000;
+  return { tokens: acc, totalTokens: totalTokens(acc), costoUsd: Math.round(usd * 1_000_000) / 1_000_000, precios: p };
+}
+
+/** Costo de una llamada de texto/JSON, sea de Claude (`usage`) o de Gemini (`usageMetadata`). */
+function costoIA(uso, modelo) {
+  return /^claude-/.test(String(modelo || '')) ? costoClaude(uso, modelo) : costoClase(uso, modelo);
+}
+
+module.exports = { PRECIOS_USD_POR_MILLON, normalizarUso, resumirUso, costoUsd, totalTokens, costoClase, precioClase, PRECIOS_CLAUDE, costoClaude, costoIA };
