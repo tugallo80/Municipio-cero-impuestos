@@ -13,9 +13,10 @@ const { GoogleGenAI } = require('@google/genai');
 
 const plan = require('../tutor/plan');
 const { LIMITES } = require('../tutor/config');
-const { costoClase } = require('./costos');
+const { costoIA } = require('./costos');
 const datos = require('./datos');
 const { conReintento, RespuestaVacia } = require('./reintento');
+const { ANTHROPIC_API_KEY, claudeJson, caerAGemini, avisarRespaldo } = require('./claude');
 
 const GEMINI_API_KEY = defineSecret('GEMINI_API_KEY');
 const MODELOS = (process.env.EDU_MODELO_PLAN || 'gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,gemini-2.5-flash-lite,gemini-flash-lite-latest')
@@ -40,10 +41,27 @@ async function profeDeLaCuenta(request, curso) {
 }
 
 /**
+ * Dic-2026: primero Claude (Haiku 5.5, lee también el PDF). Si Claude falla (sin saldo, 429, 5xx, tiempo, JSON
+ * que no sirve), se sigue con Gemini como antes (generarJsonGemini). Devuelve { modelo, json, uso }.
+ */
+async function generarJson(partes, sistema, esquema, maxSalida, op = {}) {
+  const t0 = Date.now();
+  try {
+    return await claudeJson({ partes, sistema, esquema, maxTokens: maxSalida, limiteMs: op.limiteClaudeMs || 90_000, valido: op.valido });
+  } catch (err) {
+    if (!caerAGemini(err)) throw err;
+    avisarRespaldo(op.donde || 'plan', err);
+    // A Gemini le queda el tiempo que no usó Claude (para no pasarse del tiempo de la Function).
+    const presupuestoMs = Math.max(20_000, (op.presupuestoMs || 240_000) - (Date.now() - t0));
+    return generarJsonGemini(partes, sistema, esquema, maxSalida, { ...op, presupuestoMs });
+  }
+}
+
+/**
  * EDU.16c: con reintento ante fallas pasajeras de Gemini (503 "high demand", 429, tiempo) y ante una respuesta
  * que no sirve: `valido(json)` false (p. ej. un plan sin áreas) → se reintenta UNA vez.
  */
-async function generarJson(partes, sistema, esquema, maxSalida, op = {}) {
+async function generarJsonGemini(partes, sistema, esquema, maxSalida, op = {}) {
   const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY.value() });
   const valido = op.valido || ((j) => !!j);
   const r = await conReintento(MODELOS, async (modelo, signal) => {
@@ -69,7 +87,7 @@ async function generarJson(partes, sistema, esquema, maxSalida, op = {}) {
   return { modelo: r.modelo, json: r.valor.json, uso: r.valor.uso };
 }
 
-const OPC = { region: 'us-central1', invoker: 'public', secrets: [GEMINI_API_KEY], maxInstances: 5 };
+const OPC = { region: 'us-central1', invoker: 'public', secrets: [GEMINI_API_KEY, ANTHROPIC_API_KEY], maxInstances: 5 };
 
 exports.eduPlan = onCall({ ...OPC, timeoutSeconds: 300, memory: '1GiB' }, async (request) => {
   const d = request.data || {};
@@ -110,14 +128,14 @@ exports.eduPlan = onCall({ ...OPC, timeoutSeconds: 300, memory: '1GiB' }, async 
         plan.ESQUEMA_PLAN,
         16384,
         // Un plan sin ninguna área con temas no sirve: se pide de nuevo (pasó el 13-nov con un 503 de Gemini).
-        { valido: (j) => plan.normalizarPlan(j || {}).areas.some((a) => a.temas.length) }
+        { donde: 'plan', valido: (j) => plan.normalizarPlan(j || {}).areas.some((a) => a.temas.length) }
       );
     } catch (err) {
       log('plan_error', { personalId: yo.id, error: String(err?.message || err).slice(0, 300) });
       throw new HttpsError('unavailable', 'La IA no pudo leer el PDF. Probá de nuevo o con otro archivo.');
     }
     d.pdf = null; // el PDF no se guarda
-    const costo = costoClase(r.uso, r.modelo);
+    const costo = costoIA(r.uso, r.modelo);
     await datos.registrarCostoClase(yo.id, reserva.fecha, costo.costoUsd, 0, 'plan', yo.prueba);
     if (!r.json) throw new HttpsError('unavailable', 'La IA devolvió algo que no se entiende. Probá de nuevo.');
     const extraido = plan.normalizarPlan(r.json);
@@ -141,12 +159,12 @@ exports.eduMentora = onCall({ ...OPC, timeoutSeconds: 60, memory: '256MiB' }, as
   if (!reserva.ok) return { ok: false, motivo: reserva.motivo, error: reserva.mensaje };
   let r;
   try {
-    r = await generarJson([{ text: plan.pedidoMentora(p) }], plan.instruccionMentora(), plan.ESQUEMA_MENTORA, 4096, { limiteMs: 25_000, presupuestoMs: 50_000 });
+    r = await generarJson([{ text: plan.pedidoMentora(p) }], plan.instruccionMentora(), plan.ESQUEMA_MENTORA, 4096, { donde: 'mentora', limiteClaudeMs: 20_000, limiteMs: 25_000, presupuestoMs: 50_000 });
   } catch (err) {
     log('mentora_error', { personalId: yo.id, error: String(err?.message || err).slice(0, 300) });
     throw new HttpsError('unavailable', 'La mentora no pudo responder. Probá de nuevo.');
   }
-  const costo = costoClase(r.uso, r.modelo);
+  const costo = costoIA(r.uso, r.modelo);
   await datos.registrarCostoClase(yo.id, reserva.fecha, costo.costoUsd, 0, 'mentora', yo.prueba);
   if (!r.json) throw new HttpsError('unavailable', 'La mentora devolvió algo que no se entiende. Probá de nuevo.');
   const tarjeta = plan.limpiarTarjeta(r.json);

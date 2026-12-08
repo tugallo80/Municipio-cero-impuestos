@@ -115,6 +115,9 @@ revisar() {
 
   paso "Secreto GEMINI_API_KEY"
   gcloud secrets describe GEMINI_API_KEY --project="$P" >/dev/null 2>&1 && ok "Guardado" || mal "No guardado"
+
+  paso "Secreto ANTHROPIC_API_KEY (Claude: texto y PDF de Educación)"
+  gcloud secrets describe ANTHROPIC_API_KEY --project="$P" >/dev/null 2>&1 && ok "Guardado" || mal "No guardado (sin él, el deploy de las Functions de Educación falla)"
 }
 
 datos_github() {
@@ -236,6 +239,17 @@ aplicar() {
         --replication-policy=automatic --data-file=- --format=none && ok "Guardada en Secret Manager (solo sirve para Gemini)"
     else echo "  (saltado)"; fi
     unset K
+  fi
+
+  paso "8. Clave de Claude (ANTHROPIC_API_KEY, de console.anthropic.com → API keys)"
+  if gcloud secrets describe ANTHROPIC_API_KEY --project="$P" >/dev/null 2>&1; then ok "Ya guardada"
+  else
+    local KA
+    read -r -s -p "  Pegá la clave de Claude (no se ve al escribir; Enter = después): " KA; echo
+    if [ -n "$KA" ]; then
+      printf '%s' "$KA" | gcloud secrets create ANTHROPIC_API_KEY --project="$P" --replication-policy=automatic --data-file=- --format=none && ok "Guardada en Secret Manager"
+    else echo "  (saltado)"; fi
+    unset KA
   fi
 
   revisar

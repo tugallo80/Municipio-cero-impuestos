@@ -16,7 +16,8 @@ const { GoogleGenAI } = require('@google/genai');
 
 const T = require('../tutor/tareas');
 const { LIMITES } = require('../tutor/config');
-const { costoClase } = require('./costos');
+const { costoIA } = require('./costos');
+const { ANTHROPIC_API_KEY, claudeJson, caerAGemini, avisarRespaldo } = require('./claude');
 const { fechaBolivia } = require('./cuota');
 const datos = require('./datos');
 const crypto = require('node:crypto');
@@ -51,7 +52,18 @@ async function profe(request, curso) {
   return p;
 }
 
-async function generarJson(texto, sistema, esquema) {
+/** Dic-2026: primero Claude (Haiku 5.5); si falla (sin saldo, 429, 5xx, tiempo, JSON roto), Gemini como antes. */
+async function generarJson(texto, sistema, esquema, donde) {
+  try {
+    return await claudeJson({ partes: [{ text: texto }], sistema, esquema, maxTokens: 6000, limiteMs: 25_000 });
+  } catch (err) {
+    if (!caerAGemini(err)) throw err;
+    avisarRespaldo(donde, err);
+    return generarJsonGemini(texto, sistema, esquema);
+  }
+}
+
+async function generarJsonGemini(texto, sistema, esquema) {
   const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY.value() });
   let ultimo = null;
   for (const modelo of MODELOS) {
@@ -83,18 +95,18 @@ async function conIA(yo, tipo, max, texto, sistema, esquema) {
   if (!reserva.ok) return { ok: false, motivo: reserva.motivo, error: reserva.mensaje };
   let r;
   try {
-    r = await generarJson(texto, sistema, esquema);
+    r = await generarJson(texto, sistema, esquema, tipo);
   } catch (err) {
     log(`${tipo}_error`, { personalId: yo.id, error: String(err?.message || err).slice(0, 300) });
     throw new HttpsError('unavailable', 'La mentora no pudo responder. Probá de nuevo.');
   }
-  const costo = costoClase(r.uso, r.modelo);
+  const costo = costoIA(r.uso, r.modelo);
   await datos.registrarCostoClase(yo.id, reserva.fecha, costo.costoUsd, 0, tipo, yo.prueba);
   if (!r.json) throw new HttpsError('unavailable', 'La mentora devolvió algo que no se entiende. Probá de nuevo.');
   return { ok: true, json: r.json, modelo: r.modelo, costo };
 }
 
-exports.eduTareas = onCall({ ...OPC, secrets: [GEMINI_API_KEY] }, async (request) => {
+exports.eduTareas = onCall({ ...OPC, secrets: [GEMINI_API_KEY, ANTHROPIC_API_KEY] }, async (request) => {
   const d = request.data || {};
   const accion = String(d.accion || '');
 
@@ -174,7 +186,7 @@ exports.eduTareas = onCall({ ...OPC, secrets: [GEMINI_API_KEY] }, async (request
   throw new HttpsError('invalid-argument', 'Acción desconocida.');
 });
 
-exports.eduMapa = onCall({ ...OPC, secrets: [GEMINI_API_KEY] }, async (request) => {
+exports.eduMapa = onCall({ ...OPC, secrets: [GEMINI_API_KEY, ANTHROPIC_API_KEY] }, async (request) => {
   const d = request.data || {};
   const curso = String(d.curso || '');
   const yo = await profe(request, curso);

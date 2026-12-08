@@ -20,7 +20,8 @@ const T24 = require('../tutor/tutor24');
 const IA = require('../tutor/nombres-ia');
 const T = require('../tutor/tareas');
 const { LIMITES } = require('../tutor/config');
-const { costoClase } = require('./costos');
+const { costoIA } = require('./costos');
+const { ANTHROPIC_API_KEY, MODELO_TUTOR, claudeTexto, caerAGemini, avisarRespaldo } = require('./claude');
 const { fechaBolivia } = require('./cuota');
 const datos = require('./datos');
 const { conReintento, RespuestaVacia } = require('./reintento');
@@ -31,7 +32,7 @@ const MODELOS = (process.env.EDU_MODELO_TUTOR || process.env.EDU_MODELO_PLAN || 
   .map((m) => m.trim())
   .filter(Boolean);
 const MAX_CONSULTAS_DIA = Number(process.env.EDU_MAX_CONSULTAS_TUTOR_DIA) > 0 ? Number(process.env.EDU_MAX_CONSULTAS_TUTOR_DIA) : 60;
-const OPC = { region: 'us-central1', invoker: 'public', maxInstances: 10, timeoutSeconds: 60, memory: '256MiB', secrets: [GEMINI_API_KEY] };
+const OPC = { region: 'us-central1', invoker: 'public', maxInstances: 10, timeoutSeconds: 60, memory: '256MiB', secrets: [GEMINI_API_KEY, ANTHROPIC_API_KEY] };
 
 function log(evento, campos) {
   console.log(JSON.stringify({ evento, ...campos }));
@@ -69,7 +70,37 @@ async function contextoAlumno(alumno, p) {
 // al navegador que borre lo que llegó ({ reset: true }).
 const LIMITE_INTENTO_MS = 18_000;
 const PRESUPUESTO_MS = 45_000;
+const LIMITE_CLAUDE_MS = 20_000;
+
+/**
+ * Dic-2026: el tutor responde con Claude (Sonnet 5.5: charla larga con un chico, acá la calidad pesa más que
+ * en el resto). `sistema` = [instrucción, contexto del alumno] (cada uno con su caché). Si Claude falla
+ * (sin saldo, 429, 5xx, tiempo, rechazo, vacío), se le avisa al navegador que borre lo que llegó y se sigue
+ * con Gemini como antes, con el tiempo que quede.
+ */
 async function generar(sistema, contenidos, alPedazo, alReiniciar) {
+  const t0 = Date.now();
+  let mando = false;
+  try {
+    const r = await claudeTexto({
+      sistema,
+      contenidos,
+      modelo: MODELO_TUTOR,
+      maxTokens: 2000,
+      limiteMs: LIMITE_CLAUDE_MS,
+      alPedazo: alPedazo ? async (t) => { mando = true; await alPedazo(t); } : null,
+    });
+    return { ...r, intentos: 1, fallas: [] };
+  } catch (err) {
+    if (!caerAGemini(err)) throw err;
+    avisarRespaldo('tutor', err);
+    if (mando && alReiniciar) await alReiniciar(`claude: ${String(err?.message || err).slice(0, 160)}`);
+    const presupuestoMs = Math.max(15_000, PRESUPUESTO_MS - (Date.now() - t0));
+    return generarGemini(sistema.join('\n\n'), contenidos, alPedazo, alReiniciar, presupuestoMs);
+  }
+}
+
+async function generarGemini(sistema, contenidos, alPedazo, alReiniciar, presupuestoMs = PRESUPUESTO_MS) {
   const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY.value() });
   const r = await conReintento(MODELOS, async (modelo, signal) => {
     // Gemini 3: pensar lo mínimo (responde más rápido y más barato). Si el modelo no lo acepta, sin eso.
@@ -98,7 +129,7 @@ async function generar(sistema, contenidos, alPedazo, alReiniciar) {
       }
     }
     throw new RespuestaVacia();
-  }, { intentos: 2, limiteMs: LIMITE_INTENTO_MS, presupuestoMs: PRESUPUESTO_MS, alReintentar: alReiniciar });
+  }, { intentos: 2, limiteMs: LIMITE_INTENTO_MS, presupuestoMs, alReintentar: alReiniciar });
   return { modelo: r.modelo, texto: r.valor.texto, uso: r.valor.uso, intentos: r.intentos, fallas: r.fallas };
 }
 
@@ -147,7 +178,8 @@ exports.eduTutor = onCall(OPC, async (request, response) => {
     return { ok: false, motivo: reserva.motivo, error: msj };
   }
 
-  const sistema = `${T24.instruccionTutor({ curso: ctx.curso, profe, ia: request.data?.ia })}\n\n# Lo que sabés de su vida escolar\n\n${T24.armarContexto(ctx)}`;
+  // Dos partes: la instrucción (igual para todo el curso) y el contexto del alumno; así Claude cachea cada una.
+  const sistema = [T24.instruccionTutor({ curso: ctx.curso, profe, ia: request.data?.ia }), `# Lo que sabés de su vida escolar\n\n${T24.armarContexto(ctx)}`];
   const contenidos = T24.armarConversacion(p.historial, p.pregunta);
   let r;
   let primerPedazoMs = null;
@@ -169,7 +201,7 @@ exports.eduTutor = onCall(OPC, async (request, response) => {
     if (request.acceptsStreaming) await response.sendChunk({ reset: true });
     return { ok: true, respaldo: true, texto: RESPALDO, profe, intencion, fuentes, costoUsd: 0, modelo: null, ms: Date.now() - t0 };
   }
-  const costo = costoClase(r.uso, r.modelo);
+  const costo = costoIA(r.uso, r.modelo);
   await datos.registrarCostoClase(alumno.alumnoId, reserva.fecha, costo.costoUsd, 0, 'tutor', alumno.prueba);
   const limpio = T24.limpiarRespuesta(r.texto, ctx.curso);
   const texto = limpio || RESPALDO;
@@ -183,7 +215,7 @@ exports.eduTutor = onCall(OPC, async (request, response) => {
     tokensEntrada: costo.tokens.entradaTexto + costo.tokens.entradaAudio,
     tokensSalida: costo.tokens.salidaTexto,
     costoUsd: costo.costoUsd,
-    caracteresContexto: sistema.length,
+    caracteresContexto: sistema.join('\n\n').length,
     fragmento: ctx.fragmento ? `${ctx.fragmento.temaId}@${ctx.fragmento.pagina}` : null,
     turnos: p.historial.length,
     ms,
